@@ -3,7 +3,7 @@ use crate::signatures::{CONFIDENCE_HIGH, SignatureError, SignatureResult};
 use crate::structures::{Endianness, StructureError, dyn_endian};
 use crc32fast::Hasher;
 use memchr::memmem;
-use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 /// Human readable description
 pub const DESCRIPTION: &str = "JFFS2 filesystem";
@@ -22,6 +22,13 @@ pub fn jffs2_magic() -> Vec<Vec<u8>> {
         b"\x85\x19\x01\xe0".to_vec(),
         b"\x85\x19\x02\xe0".to_vec(),
         b"\x85\x19\x03\x20".to_vec(),
+        // The same node types after being obsoleted (JFFS2_NODE_ACCURATE cleared)
+        b"\x19\x85\xc0\x01".to_vec(),
+        b"\x19\x85\xc0\x02".to_vec(),
+        b"\x19\x85\x00\x03".to_vec(),
+        b"\x85\x19\x01\xc0".to_vec(),
+        b"\x85\x19\x02\xc0".to_vec(),
+        b"\x85\x19\x03\x00".to_vec(),
     ]
 }
 
@@ -128,12 +135,19 @@ pub struct JFFS2Node {
     pub endianness: Endianness,
 }
 
-#[derive(FromBytes, KnownLayout, Unaligned, Immutable)]
+/// The node header fields covered by the header CRC
+#[derive(FromBytes, IntoBytes, KnownLayout, Unaligned, Immutable)]
 #[repr(C, packed)]
-struct JFFS2NodeBytes {
+struct JFFS2NodeFields {
     magic: dyn_endian::U16,
     node_type: dyn_endian::U16,
     size: dyn_endian::U32,
+}
+
+#[derive(FromBytes, IntoBytes, KnownLayout, Unaligned, Immutable)]
+#[repr(C, packed)]
+struct JFFS2NodeBytes {
+    fields: JFFS2NodeFields,
     crc: dyn_endian::U32,
 }
 
@@ -144,26 +158,35 @@ pub fn parse_jffs2_node_header(node_data: &[u8]) -> Result<JFFS2Node, StructureE
     const LITTLE_ENDIAN_MAGIC: dyn_endian::U16 = dyn_endian::U16::new(MAGIC, Endianness::Little);
     const BIG_ENDIAN_MAGIC: dyn_endian::U16 = dyn_endian::U16::new(MAGIC, Endianness::Big);
 
-    // Number of header bytes over which the header CRC is calculated
-    const JFFS2_HEADER_CRC_SIZE: usize = 8;
+    // Node type flag that JFFS2 clears when a node becomes obsolete
+    const JFFS2_NODE_ACCURATE: u16 = 0x2000;
 
-    // Parse the node header
-    let (node_header, _) =
-        JFFS2NodeBytes::ref_from_prefix(node_data).map_err(|_| StructureError)?;
+    // Parse (copy) the node header
+    let (mut node_header, _) =
+        JFFS2NodeBytes::read_from_prefix(node_data).map_err(|_| StructureError)?;
 
-    let endianness = match node_header.magic {
+    let endianness = match node_header.fields.magic {
         LITTLE_ENDIAN_MAGIC => Endianness::Little,
         BIG_ENDIAN_MAGIC => Endianness::Big,
         _ => return Err(StructureError),
     };
 
+    // JFFS2 marks a node obsolete by clearing JFFS2_NODE_ACCURATE in the node type on flash,
+    // without updating the header CRC. Restore the flag in our copy of the header before
+    // computing the CRC so that obsolete nodes still validate; for all other nodes the flag
+    // is already set.
+    node_header
+        .fields
+        .node_type
+        .mutate(endianness, |node_type| node_type | JFFS2_NODE_ACCURATE);
+
     // Calculate the node header CRC
-    let node_calculated_crc = jffs2_node_crc(&node_data[0..JFFS2_HEADER_CRC_SIZE]);
+    let node_calculated_crc = jffs2_node_crc(node_header.fields.as_bytes());
 
     // Validate the node header CRC
     if node_calculated_crc == node_header.crc.get(endianness) {
         return Ok(JFFS2Node {
-            size: node_header.size.get(endianness) as usize,
+            size: node_header.fields.size.get(endianness) as usize,
             endianness,
         });
     }
@@ -212,5 +235,78 @@ pub fn jffs2_extractor() -> extractors::Extractor {
         ],
         exit_codes: vec![0, 1, 2],
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DIRENT: u16 = 0xE001;
+    const INODE: u16 = 0xE002;
+    const CLEANMARKER: u16 = 0x2003;
+
+    /// Build a 12-byte node header (no payload). The CRC is always computed with
+    /// JFFS2_NODE_ACCURATE set; `obsolete` then clears it, as JFFS2 does on flash.
+    fn node(endianness: Endianness, node_type: u16, obsolete: bool) -> Vec<u8> {
+        let fields = JFFS2NodeFields {
+            magic: dyn_endian::U16::new(0x1985, endianness),
+            node_type: dyn_endian::U16::new(node_type, endianness),
+            size: dyn_endian::U32::new(JFFS2_NODE_STRUCT_SIZE as u32, endianness),
+        };
+        let crc = dyn_endian::U32::new(jffs2_node_crc(fields.as_bytes()), endianness);
+        let mut header = JFFS2NodeBytes { fields, crc };
+
+        if obsolete {
+            header.fields.node_type.mutate(endianness, |t| t & !0x2000);
+        }
+        header.as_bytes().to_vec()
+    }
+
+    #[test]
+    fn obsolete_node_header_validates() {
+        for endianness in [Endianness::Little, Endianness::Big] {
+            for node_type in [DIRENT, INODE, CLEANMARKER] {
+                let header = node(endianness, node_type, true);
+                let parsed = parse_jffs2_node_header(&header).expect("obsolete node rejected");
+                assert_eq!(parsed.size, JFFS2_NODE_STRUCT_SIZE);
+                assert_eq!(parsed.endianness, endianness);
+            }
+        }
+    }
+
+    #[test]
+    fn bad_crc_still_rejected() {
+        for obsolete in [false, true] {
+            let mut header = node(Endianness::Big, INODE, obsolete);
+            header[8] ^= 0xFF;
+            assert!(parse_jffs2_node_header(&header).is_err());
+        }
+    }
+
+    #[test]
+    fn image_starting_with_obsolete_node_is_detected() {
+        for endianness in [Endianness::Little, Endianness::Big] {
+            let mut image = Vec::new();
+            image.extend(node(endianness, INODE, true));
+            image.extend(node(endianness, DIRENT, false));
+            image.extend(node(endianness, INODE, true));
+            image.extend(node(endianness, CLEANMARKER, false));
+            let image_size = image.len();
+            image.extend([0xFF; 16]);
+
+            assert!(
+                jffs2_magic().iter().any(|magic| image.starts_with(magic)),
+                "no magic pattern matches an obsolete first node"
+            );
+
+            let result = jffs2_parser(&image, 0).expect("image not detected");
+            assert_eq!(result.size, image_size);
+            assert!(
+                result.description.contains("nodes: 4"),
+                "{}",
+                result.description
+            );
+        }
     }
 }

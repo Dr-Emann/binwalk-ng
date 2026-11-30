@@ -3,7 +3,7 @@ use super::Endianness;
 macro_rules! dyn_endian_ty {
     ($($vis:vis struct $name:ident($underlying:ty));* $(;)?) => {
         $(
-        #[derive(Copy, Clone, PartialEq, Eq, zerocopy::FromBytes, zerocopy::KnownLayout, zerocopy::Unaligned, zerocopy::Immutable)]
+        #[derive(Copy, Clone, PartialEq, Eq, zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::KnownLayout, zerocopy::Unaligned, zerocopy::Immutable)]
         #[repr(transparent)]
         $vis struct $name([u8; size_of::<$underlying>()]);
 
