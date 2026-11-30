@@ -25,6 +25,13 @@ macro_rules! dyn_endian_ty {
                     Endianness::Big => <$underlying>::from_be_bytes(self.0),
                 }
             }
+
+            /// Replace the value with `f` applied to it, keeping the given byte order
+            #[inline]
+            #[allow(unused)]
+            $vis fn mutate(&mut self, endianness: Endianness, f: impl FnOnce($underlying) -> $underlying) {
+                *self = Self::new(f(self.get(endianness)), endianness);
+            }
         }
         )*
     };
